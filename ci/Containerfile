@@ -6,18 +6,37 @@
 # vl-release and pmdocs from the ValkyrianLabs APT repository.
 FROM docker.io/library/ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
 
-# Newest vl-release / pmdocs in the ValkyrianLabs APT index when ci/run-ci built the image; part
-# of the image tag, so a new tool release rebuilds the image.
+# Set by ci/run-ci: the newest version of each ValkyrianLabs tool (vl-release, pmdocs) that this
+# file installs, from the APT index. Part of the image tag, so a release of one rebuilds the image.
 ARG VALKYRIANLABS_TOOLS=""
 
 ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/home/ci \
     CI=true
 
+# Package archives sometimes fail requests: retry downloads, and stop on an incomplete package index.
+RUN printf '%s\n' 'Acquire::Retries "8";' 'APT::Update::Error-Mode "any";' > /etc/apt/apt.conf.d/80-ci-retries
+
+# apt retries timeouts and refused connections, but gives a file one request only on an HTTP 503. Network steps
+# without retries of their own run under ci-retry: up to 10 attempts, 5 s, 10 s, 15 s ... apart. A re-run
+# apt-get install keeps the .deb files it already downloaded, so its attempts add up.
+RUN printf '%s\n' '#!/bin/sh' \
+      '# ci-retry COMMAND [ARGS...]: run COMMAND; if it fails, try again, 10 attempts in all, 5 s, 10 s ... apart.' \
+      'attempt=1' \
+      'while :; do' \
+      '  "$@" && exit 0' \
+      '  status=$?' \
+      '  [ "$attempt" -lt 10 ] || exit "$status"' \
+      '  echo "ci-retry: attempt $attempt of 10 failed (status $status), retrying in $((attempt * 5)) s: $*" >&2' \
+      '  sleep "$((attempt * 5))"' \
+      '  attempt=$((attempt + 1))' \
+      'done' > /usr/local/bin/ci-retry \
+ && chmod 0755 /usr/local/bin/ci-retry
+
 # Base and build tools. sudo is for CI steps that want root inside the container; every user in
 # this container may use it, and container root is an unprivileged subordinate uid on the host.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
+RUN ci-retry apt-get update \
+ && ci-retry apt-get install -y --no-install-recommends \
       ca-certificates curl git gnupg openssl sudo \
       build-essential meson ninja-build pkgconf libcurl4-openssl-dev libgtest-dev \
       dpkg-dev debhelper \
@@ -29,13 +48,13 @@ RUN apt-get update \
 # their signed APT repositories.
 RUN set -eux; \
     install -d -m 0755 /etc/apt/keyrings; \
-    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli.gpg; \
-    curl -fsSL https://apt.valkyrianlabs.com/pubkey.gpg -o /etc/apt/keyrings/valkyrianlabs.gpg; \
+    curl -fsSL --retry 8 --retry-all-errors --retry-delay 2 https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli.gpg; \
+    curl -fsSL --retry 8 --retry-all-errors --retry-delay 2 https://apt.valkyrianlabs.com/pubkey.gpg -o /etc/apt/keyrings/valkyrianlabs.gpg; \
     chmod 0644 /etc/apt/keyrings/*.gpg; \
     echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list; \
     echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/valkyrianlabs.gpg] https://apt.valkyrianlabs.com stable main" > /etc/apt/sources.list.d/valkyrianlabs.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends gh vl-release pmdocs; \
+    ci-retry apt-get update; \
+    ci-retry apt-get install -y --no-install-recommends gh vl-release pmdocs; \
     rm -rf /var/lib/apt/lists/*; \
     echo "tools: ${VALKYRIANLABS_TOOLS}"; \
     vlr --version; pmdocs --version; gh --version | head -1
