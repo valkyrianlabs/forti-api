@@ -85,13 +85,20 @@ build_image() {
     )"
   fi
   repository="localhost/$project-ci"
+  # This repository's image names only. podman lists every name of a matching image, and an image
+  # built from the same instructions as another repository's is that repository's image too:
+  # removing its name there would take the image away from a job that is using it.
+  own_images() {
+    podman images --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repository" |
+      awk -v own="$repository:" 'index($0, own) == 1'
+  }
   tag="$({ cat "$root/ci/Containerfile"; echo "$tools"; } | sha256sum | cut -c1-16)"
   image="$repository:$tag"
   shown="${tools:-unknown}"
   [ -n "$installed" ] || shown=none
 
   if ! podman image exists "$image"; then
-    if [ -n "$installed" ] && [ -z "$tools" ] && latest="$(podman images --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repository" | head -n1)" && [ -n "$latest" ]; then
+    if [ -n "$installed" ] && [ -z "$tools" ] && latest="$(own_images | head -n1)" && [ -n "$latest" ]; then
       echo "run-ci: tool index unreachable; reusing $latest" >&2
       image="$latest"
     else
@@ -110,8 +117,7 @@ build_image() {
         done
         # Older tags go, except those a running job's container still uses: `rmi --force` would kill
         # that job (exit 143 mid-test). They are removed by the next build after those jobs finish.
-        podman images --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repository" |
-          { grep -vx "$image" || true; } | while read -r old; do podman rmi "$old" >/dev/null 2>&1 || true; done
+        own_images | { grep -vx "$image" || true; } | while read -r old; do podman rmi "$old" >/dev/null 2>&1 || true; done
       fi
       flock -u 9
     fi
