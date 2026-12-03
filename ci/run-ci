@@ -65,30 +65,49 @@ cache="${CI_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/$project-ci}"
 mkdir -p "$cache/pnpm-store" "$cache/npm"
 
 # --- image -----------------------------------------------------------------------------------
-# Tagged by the Containerfile and the newest ValkyrianLabs tool versions, so editing either
-# rebuilds it; otherwise the existing image is reused.
+# Tagged by the Containerfile and the newest version of each ValkyrianLabs tool it installs (its name
+# on a non-comment line), so editing the file or releasing such a tool rebuilds it; otherwise the
+# existing image is reused. Images that install none of the tools never depend on their releases.
 build_image() {
-  local tools repository tag latest
-  tools="$(
-    for arch in all amd64; do curl -fsS --max-time 15 "https://apt.valkyrianlabs.com/dists/stable/main/binary-$arch/Packages" || true; done |
-      awk '$1 == "Package:" { name = $2 } $1 == "Version:" && (name == "vl-release" || name == "pmdocs") { print name "=" $2 }' |
-      sort -V | awk -F= '{ newest[$1] = $0 } END { for (n in newest) print newest[n] }' | sort | tr '\n' ' '
-  )"
+  local tool installed="" tools="" shown repository tag latest
+  for tool in vl-release pmdocs; do
+    if awk -v tool="$tool" '!/^[[:space:]]*#/ && (" " $0 " ") ~ ("[^[:alnum:]._+-]" tool "[^[:alnum:]._+-]") { found = 1 }
+      END { exit !found }' "$root/ci/Containerfile"; then
+      installed="$installed $tool"
+    fi
+  done
+  if [ -n "$installed" ]; then
+    tools="$(
+      for arch in all amd64; do curl -fsS --max-time 15 "https://apt.valkyrianlabs.com/dists/stable/main/binary-$arch/Packages" || true; done |
+        awk -v installed="$installed" 'BEGIN { split(installed, names, " "); for (i in names) wanted[names[i]] = 1 }
+          $1 == "Package:" { name = $2 } $1 == "Version:" && (name in wanted) { print name "=" $2 }' |
+        sort -V | awk -F= '{ newest[$1] = $0 } END { for (n in newest) print newest[n] }' | sort | tr '\n' ' '
+    )"
+  fi
   repository="localhost/$project-ci"
   tag="$({ cat "$root/ci/Containerfile"; echo "$tools"; } | sha256sum | cut -c1-16)"
   image="$repository:$tag"
+  shown="${tools:-unknown}"
+  [ -n "$installed" ] || shown=none
 
   if ! podman image exists "$image"; then
-    if [ -z "$tools" ] && latest="$(podman images --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repository" | head -n1)" && [ -n "$latest" ]; then
+    if [ -n "$installed" ] && [ -z "$tools" ] && latest="$(podman images --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repository" | head -n1)" && [ -n "$latest" ]; then
       echo "run-ci: tool index unreachable; reusing $latest" >&2
       image="$latest"
     else
       exec 9>"$cache/build.lock"
       flock 9
       if ! podman image exists "$image"; then
-        echo "run-ci: building $image (tools: ${tools:-unknown})" >&2
-        podman build --quiet --tag "$image" --build-arg "VALKYRIANLABS_TOOLS=$tools" \
-          --file "$root/ci/Containerfile" "$root/ci" >/dev/null
+        echo "run-ci: building $image (tools: $shown)" >&2
+        # Up to three attempts: a package archive that fails requests mid-build usually recovers shortly.
+        local attempt
+        for attempt in 1 2 3; do
+          podman build --quiet --tag "$image" --build-arg "VALKYRIANLABS_TOOLS=$tools" \
+            --file "$root/ci/Containerfile" "$root/ci" >/dev/null && break
+          [ "$attempt" -lt 3 ] || die "image build failed after 3 attempts"
+          echo "run-ci: image build attempt $attempt failed; retrying in 30s" >&2
+          sleep 30
+        done
         # Older tags go, except those a running job's container still uses: `rmi --force` would kill
         # that job (exit 143 mid-test). They are removed by the next build after those jobs finish.
         podman images --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repository" |
